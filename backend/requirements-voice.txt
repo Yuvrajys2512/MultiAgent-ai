@@ -1,0 +1,8 @@
+# Phase 3 — local voice pipeline (Python 3.11). All free / open-source, no torch.
+faster-whisper>=1.0     # speech -> text (tries CUDA on the RTX 3050, falls back to CPU)
+openwakeword>=0.6       # "Hey Jarvis" wake word (onnx inference)
+sounddevice>=0.4        # microphone capture + speaker playback (bundles PortAudio)
+numpy>=1.26
+pyttsx3>=2.90           # text -> speech via Windows SAPI (reliable, offline)
+# Optional higher-quality local TTS, attempted separately (may need espeak-ng):
+#   pip install piper-tts

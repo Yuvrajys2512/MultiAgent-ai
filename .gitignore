@@ -1,0 +1,36 @@
+.claude/
+**/CLAUDE.md
+
+# dependencies
+node_modules/
+**/node_modules/
+
+# next.js
+apps/hud/.next/
+apps/hud/out/
+apps/hud/next-env.d.ts
+
+# python
+backend/.venv/
+__pycache__/
+*.pyc
+.python-version
+
+# tauri / rust
+src-tauri/target/
+
+# voice models + engine (large binaries; rebuilt by scripts/setup_piper.py)
+models/
+backend/piper/
+*.onnx
+*.bin
+
+# env / secrets
+.env
+.env.local
+
+# os / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
