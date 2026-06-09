@@ -31,8 +31,13 @@ export function TopBar() {
   }, []);
 
   return (
-    <div className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-start justify-between p-6">
-      <div className="panel corner rounded-md px-4 py-2.5">
+    // data-tauri-drag-region: in the desktop shell (frameless window) the top
+    // bar doubles as the drag handle. Inert in the browser.
+    <div
+      data-tauri-drag-region
+      className="pointer-events-auto absolute inset-x-0 top-0 z-30 flex items-start justify-between p-6"
+    >
+      <div data-tauri-drag-region className="panel corner rounded-md px-4 py-2.5">
         <div className="font-display text-sm text-cyan-200 glow">
           MULTI-AGENT CORE
         </div>
@@ -48,6 +53,7 @@ export function TopBar() {
       </div>
 
       <div
+        data-tauri-drag-region
         className="panel corner rounded-md px-4 py-2.5 text-right"
         style={{ ["--accent" as string]: agent.color }}
       >

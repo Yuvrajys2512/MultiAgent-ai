@@ -1,0 +1,22 @@
+# JARVIS desktop shell: a transparent, always-on-top Tauri 2 window that hosts
+# the Next.js HUD. The Python brain stays a separate process (run.py).
+[package]
+name = "jarvis-hud"
+version = "0.1.0"
+description = "JARVIS multi-agent HUD desktop shell"
+edition = "2021"
+
+[lib]
+name = "jarvis_hud_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+
+[profile.release]
+strip = true
+lto = true
