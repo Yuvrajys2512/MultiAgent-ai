@@ -51,7 +51,7 @@ Sender = Callable[[dict], Awaitable[None]]
 
 def _summarize_call(name: str, args: dict) -> str:
     """A short human label for a tool invocation, for the HUD caption."""
-    key = next((args[k] for k in ("name", "path", "query", "command", "source")
+    key = next((args[k] for k in ("name", "path", "query", "url", "command", "source")
                 if isinstance(args.get(k), str)), None)
     if name == "set_volume":
         if args.get("mute") is True:
@@ -69,6 +69,10 @@ def _summarize_result(result: dict) -> str:
     """A short human label for a tool result."""
     if "error" in result:
         return f"⚠ {result['error']}"
+    if "results" in result:
+        return f"{result.get('count', 0)} web results"
+    if "content" in result and "title" in result:
+        return f"read “{(result.get('title') or result['url'])[:50]}”"
     if "count" in result:
         return f"{result['count']} items"
     if "processes" in result:

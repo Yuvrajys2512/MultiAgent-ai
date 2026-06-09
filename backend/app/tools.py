@@ -17,8 +17,10 @@ return a helpful message instead of crashing the turn.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
 
@@ -360,6 +362,135 @@ def run_shell(command: str) -> dict[str, Any]:
         return {"error": f"could not run command: {exc}"}
 
 
+# --- web & knowledge ---------------------------------------------------------
+
+# Descriptive UA with a contact link — required by some APIs (e.g. Wikipedia's
+# bot policy). A browser UA is used for general page fetches for broad
+# compatibility with sites that reject non-browser clients.
+_CONTACT_UA = "JARVIS-MultiAgent/1.0 (+https://github.com/Yuvrajys2512/MultiAgent-ai)"
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
+)
+
+def web_search(query: str, max_results: int = 5) -> dict[str, Any]:
+    """Search the web (DuckDuckGo, free, no API key). Returns titles/urls/snippets."""
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        return {"error": "ddgs not installed (pip install ddgs)"}
+    n = max(1, min(int(max_results), 10))
+    try:
+        with DDGS() as ddgs:
+            raw = list(ddgs.text(query, max_results=n))
+    except Exception as exc:  # noqa: BLE001 - network/ratelimit can throw broadly
+        return {"error": f"search failed: {exc}"}
+    results = [
+        {
+            "title": r.get("title", ""),
+            "url": r.get("href", "") or r.get("link", ""),
+            "snippet": (r.get("body", "") or "")[:300],
+        }
+        for r in raw
+    ]
+    if not results:
+        return {"query": query, "count": 0, "results": [], "note": "no results"}
+    return {"query": query, "count": len(results), "results": results}
+
+
+class _TextExtractor(HTMLParser):
+    """Pull visible text out of HTML, skipping script/style/nav noise."""
+
+    _SKIP = {"script", "style", "head", "noscript", "svg", "nav", "footer"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self.chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if tag in self._SKIP:
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._SKIP and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            text = data.strip()
+            if text:
+                self.chunks.append(text)
+
+
+def _wikipedia_summary(url: str) -> dict[str, Any] | None:
+    """Wikipedia blocks scrapers; use its official, allowed REST summary API."""
+    m = re.search(r"https?://(\w+)\.wikipedia\.org/wiki/(.+)$", url, re.I)
+    if not m:
+        return None
+    import httpx
+
+    lang, title = m.group(1), m.group(2).split("#")[0]
+    api = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{title}"
+    try:
+        resp = httpx.get(api, timeout=15, follow_redirects=True,
+                         headers={"User-Agent": _CONTACT_UA})
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception:  # noqa: BLE001 - fall back to normal fetch on any failure
+        return None
+    extract = data.get("extract", "")
+    if not extract:
+        return None
+    return {
+        "url": url,
+        "title": data.get("title", ""),
+        "truncated": False,
+        "content": extract,
+    }
+
+
+def fetch_page(url: str, max_chars: int = 3000) -> dict[str, Any]:
+    """Fetch a web page and return its readable text (truncated)."""
+    if not re.match(r"^https?://", url, re.IGNORECASE):
+        url = "https://" + url
+    wiki = _wikipedia_summary(url)
+    if wiki is not None:
+        return wiki
+    import httpx
+
+    try:
+        resp = httpx.get(
+            url,
+            timeout=15,
+            follow_redirects=True,
+            headers={"User-Agent": _BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"},
+        )
+        resp.raise_for_status()
+    except Exception as exc:  # noqa: BLE001 - network can throw broadly
+        return {"error": f"could not fetch '{url}': {exc}"}
+
+    ctype = resp.headers.get("content-type", "")
+    if "html" not in ctype and "text" not in ctype:
+        return {"error": f"unsupported content type: {ctype or 'unknown'}"}
+
+    parser = _TextExtractor()
+    try:
+        parser.feed(resp.text[:500_000])
+    except Exception:  # noqa: BLE001 - malformed HTML shouldn't crash the turn
+        pass
+    text = re.sub(r"\s+\n", "\n", " ".join(parser.chunks))
+    text = re.sub(r"[ \t]{2,}", " ", text).strip()
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", resp.text, re.I | re.S)
+    title = title_match.group(1).strip() if title_match else ""
+    return {
+        "url": str(resp.url),
+        "title": title,
+        "truncated": len(text) > max_chars,
+        "content": text[:max_chars],
+    }
+
+
 # --- registry ----------------------------------------------------------------
 
 _REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
@@ -375,6 +506,8 @@ _REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
     "move_to_trash": move_to_trash,
     "move_path": move_path,
     "run_shell": run_shell,
+    "web_search": web_search,
+    "fetch_page": fetch_page,
 }
 
 # JSON schemas the model sees. Kept terse; descriptions double as usage hints.
@@ -532,6 +665,35 @@ SPECS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {"command": {"type": "string", "description": "PowerShell command."}},
                 "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web for current information, news, or facts. "
+            "Use this whenever the answer needs live or external knowledge.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What to search for."},
+                    "max_results": {"type": "integer", "description": "How many results (default 5)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_page",
+            "description": "Open a specific web page URL and read its text content. "
+            "Use to get details from a search result or a known link.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string", "description": "The page URL."}},
+                "required": ["url"],
             },
         },
     },
