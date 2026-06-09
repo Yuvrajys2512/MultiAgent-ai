@@ -12,6 +12,15 @@ export interface Caption {
   text: string;
 }
 
+/** Live system metrics from the backend (percentages). */
+export interface Telemetry {
+  cpu?: number;
+  mem?: number;
+  disk?: number;
+  gpu?: number;
+  vram?: number;
+}
+
 interface HudState {
   booted: boolean;
   status: Status;
@@ -20,6 +29,7 @@ interface HudState {
   connected: boolean;
   captions: Caption[];
   streamId: string | null;
+  telemetry: Telemetry | null;
   setBooted: (b: boolean) => void;
   setStatus: (s: Status) => void;
   setActiveAgent: (a: AgentId) => void;
@@ -30,6 +40,7 @@ interface HudState {
   appendStream: (text: string) => void;
   endStream: (fullText?: string) => void;
   clearCaptions: () => void;
+  setTelemetry: (t: Telemetry) => void;
 }
 
 export const useHud = create<HudState>((set) => ({
@@ -39,6 +50,7 @@ export const useHud = create<HudState>((set) => ({
   micEnabled: false,
   connected: false,
   streamId: null,
+  telemetry: null,
   captions: [
     {
       id: "seed",
@@ -84,4 +96,5 @@ export const useHud = create<HudState>((set) => ({
           : s.captions,
     })),
   clearCaptions: () => set({ captions: [], streamId: null }),
+  setTelemetry: (telemetry) => set({ telemetry }),
 }));

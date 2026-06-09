@@ -22,6 +22,12 @@ interface ServerEvent {
   name?: string; // tool name
   phase?: "call" | "result"; // tool lifecycle
   summary?: string; // short tool description
+  // telemetry (live system %, any may be absent)
+  cpu?: number;
+  mem?: number;
+  disk?: number;
+  gpu?: number;
+  vram?: number;
 }
 
 function handleEvent(msg: ServerEvent) {
@@ -63,6 +69,16 @@ function handleEvent(msg: ServerEvent) {
           text: `→ ${msg.summary}`,
         });
       }
+      break;
+    case "telemetry":
+      // Real machine metrics — the Telemetry panel stops faking it.
+      s.setTelemetry({
+        cpu: msg.cpu,
+        mem: msg.mem,
+        disk: msg.disk,
+        gpu: msg.gpu,
+        vram: msg.vram,
+      });
       break;
     case "error":
       s.pushCaption({

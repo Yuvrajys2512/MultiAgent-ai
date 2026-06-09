@@ -6,20 +6,56 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import traceback
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import protocol as p
 from . import tools
-from .agents import AGENTS, ORCHESTRATOR_ID, route
+from .agents import AGENTS, ORCHESTRATOR_ID, smart_route
 from .llm import chat, ollama_available, stream_chat
 
 # How many tool round-trips a single turn may take before we force an answer.
 MAX_TOOL_STEPS = 5
+
+# Rolling conversation memory per session, in messages (tool chatter included).
+MAX_HISTORY = 30
+
+# Tool results are kept in history but clipped hard — enough for the model to
+# remember WHAT happened, without flooding the context window with JSON.
+_HISTORY_TOOL_CHARS = 400
+
+
+class Session:
+    """Per-connection conversation state: rolling history + active specialist.
+
+    History keeps whole turns INCLUDING tool calls/results. This matters: if
+    past replies appeared without their tool calls, the model learns to claim
+    actions without acting (observed with qwen2.5-coder 7B). Seeing the
+    user → tool call → tool result → reply pattern keeps it honest.
+    """
+
+    __slots__ = ("history", "agent_id")
+
+    def __init__(self) -> None:
+        self.history: list[dict] = []
+        self.agent_id: str = ORCHESTRATOR_ID
+
+    def remember(self, turn_messages: list[dict]) -> None:
+        for m in turn_messages:
+            m = dict(m)
+            if m.get("role") == "tool":
+                m["content"] = (m.get("content") or "")[:_HISTORY_TOOL_CHARS]
+            self.history.append(m)
+        del self.history[:-MAX_HISTORY]
+        # Never start mid-turn (an orphan tool result confuses the model).
+        while self.history and self.history[0].get("role") != "user":
+            self.history.pop(0)
 
 # Appended to every agent's system prompt so the model knows its hands are real.
 _TOOL_PREAMBLE = (
@@ -30,6 +66,10 @@ _TOOL_PREAMBLE = (
     "undoable). After tools run, reply briefly in your own voice about what you "
     "did. For pure conversation, just answer; don't call tools. Refer to the "
     "user's home folder as ~ (e.g. ~/Desktop); never guess the Windows username."
+    " IMPORTANT: earlier conversation is only a record of the past. To take any "
+    "action or report any current state in THIS turn, you must call the tool in "
+    "THIS turn — never claim you did something unless its tool result appears "
+    "in this turn."
 )
 
 # Connected HUD clients + the running loop (so the voice thread can reach them).
@@ -130,13 +170,21 @@ async def _emit_as_tokens(send: Sender, agent_id: str, text: str) -> None:
             await asyncio.sleep(0.02)
 
 
-async def _run_tool_loop(send: Sender, agent, text: str) -> str:
-    """Let the model call tools until it produces a final answer. Returns the text."""
+async def _run_tool_loop(
+    send: Sender, agent, text: str, history: list[dict] | None = None
+) -> tuple[str, list[dict]]:
+    """Let the model call tools until it produces a final answer.
+
+    Returns ``(final_text, turn_messages)`` where ``turn_messages`` is every
+    message this turn produced (user, assistant, tool) for session memory.
+    """
     system = agent.system + _TOOL_PREAMBLE
     messages: list[dict] = [
         {"role": "system", "content": system},
+        *(history or []),
         {"role": "user", "content": text},
     ]
+    prefix = len(messages) - 1  # turn messages start at the user message
     for _ in range(MAX_TOOL_STEPS):
         msg = await chat(agent.model, messages, tools=tools.SPECS)
         if msg is None:  # no local model — fall back to the mock stream
@@ -144,7 +192,9 @@ async def _run_tool_loop(send: Sender, agent, text: str) -> str:
             async for tok in stream_chat(agent.model, agent.system, text):
                 parts.append(tok)
                 await send(p.token(agent.id, tok))
-            return "".join(parts)
+            full = "".join(parts)
+            messages.append({"role": "assistant", "content": full})
+            return full, messages[prefix:]
 
         content = (msg.get("content") or "").strip()
         calls = msg.get("tool_calls") or []
@@ -153,7 +203,8 @@ async def _run_tool_loop(send: Sender, agent, text: str) -> str:
             calls = _extract_tool_calls(content)
         if not calls:
             await _emit_as_tokens(send, agent.id, content)
-            return content
+            messages.append({"role": "assistant", "content": content})
+            return content, messages[prefix:]
 
         messages.append(msg)
         for call in calls:
@@ -177,12 +228,14 @@ async def _run_tool_loop(send: Sender, agent, text: str) -> str:
     final = await chat(agent.model, messages)
     content = (final or {}).get("content", "").strip() if final else ""
     await _emit_as_tokens(send, agent.id, content)
-    return content
+    messages.append({"role": "assistant", "content": content})
+    return content, messages[prefix:]
 
 
 async def process_turn(
     send: Sender,
     text: str,
+    session: Session,
     *,
     speak: bool = False,
     emit_transcript: bool = False,
@@ -192,19 +245,22 @@ async def process_turn(
         await send(p.transcript(text))
     await send(p.status("thinking"))
 
-    agent_id = route(text)
+    agent_id = await smart_route(text, session.agent_id, session.history)
     if agent_id not in AGENTS:
         agent_id = ORCHESTRATOR_ID
+    session.agent_id = agent_id
     agent = AGENTS[agent_id]
     await send(p.route(agent_id))
 
     await send(p.status("speaking"))
     full = ""
+    turn: list[dict] = [{"role": "user", "content": text}]
     try:
-        full = await _run_tool_loop(send, agent, text)
+        full, turn = await _run_tool_loop(send, agent, text, session.history)
     except Exception as exc:  # noqa: BLE001
         await send(p.error(f"{agent.name} failed: {exc}"))
     await send(p.message(agent_id, full))
+    session.remember(turn)
 
     if speak and full.strip():
         try:
@@ -217,7 +273,57 @@ async def process_turn(
     await send(p.status("idle"))
 
 
+# --- live telemetry -----------------------------------------------------------
+
+def _sample_telemetry() -> dict:
+    """One snapshot of system load (percentages). Missing probes are omitted."""
+    out: dict = {}
+    try:
+        import psutil
+
+        out["cpu"] = psutil.cpu_percent(interval=None)
+        out["mem"] = psutil.virtual_memory().percent
+        out["disk"] = psutil.disk_usage(str(Path.home().anchor or "C:\\")).percent
+    except Exception:  # noqa: BLE001 - telemetry is best-effort
+        pass
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=utilization.gpu,memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            util, used, total = proc.stdout.strip().splitlines()[0].split(",")
+            out["gpu"] = float(util)
+            out["vram"] = round(float(used) / float(total) * 100, 1)
+    except Exception:  # noqa: BLE001 - no NVIDIA GPU / driver — skip silently
+        pass
+    return out
+
+
+async def _telemetry_loop() -> None:
+    """Broadcast real system metrics to connected HUDs every couple of seconds."""
+    while True:
+        try:
+            if _clients:
+                data = await asyncio.to_thread(_sample_telemetry)
+                if data:
+                    await _broadcast(p.telemetry(data))
+        except Exception:  # noqa: BLE001 - never let telemetry kill the app
+            pass
+        await asyncio.sleep(2.0)
+
+
 # --- bridges the voice thread -> asyncio loop --------------------------------
+# Voice is one ongoing conversation; it keeps its own session across utterances.
+_voice_session = Session()
+
+
 def _emit_threadsafe(event: dict) -> None:
     if _loop is not None:
         asyncio.run_coroutine_threadsafe(_broadcast(event), _loop)
@@ -226,7 +332,9 @@ def _emit_threadsafe(event: dict) -> None:
 def _submit_turn(text: str) -> None:
     if _loop is not None:
         asyncio.run_coroutine_threadsafe(
-            process_turn(_broadcast, text, speak=True, emit_transcript=True),
+            process_turn(
+                _broadcast, text, _voice_session, speak=True, emit_transcript=True
+            ),
             _loop,
         )
 
@@ -235,6 +343,7 @@ def _submit_turn(text: str) -> None:
 async def lifespan(app: FastAPI):
     global _loop, _voice
     _loop = asyncio.get_running_loop()
+    telemetry_task = asyncio.create_task(_telemetry_loop())
     if os.getenv("VOICE", "1") != "0":
         try:
             from .voice.engine import VoiceEngine
@@ -244,6 +353,7 @@ async def lifespan(app: FastAPI):
         except Exception:
             traceback.print_exc()
     yield
+    telemetry_task.cancel()
     if _voice is not None:
         _voice.stop()
 
@@ -275,6 +385,7 @@ async def health() -> dict:
 async def ws(socket: WebSocket) -> None:
     await socket.accept()
     _clients.add(socket)
+    session = Session()  # conversation memory lives as long as the connection
     await socket.send_json(p.status("idle"))
     try:
         while True:
@@ -287,7 +398,7 @@ async def ws(socket: WebSocket) -> None:
                 if text:
                     # Typed text: the HUD already shows the user line, so no
                     # transcript echo. Don't speak typed input by default.
-                    await process_turn(socket.send_json, text)
+                    await process_turn(socket.send_json, text, session)
     except WebSocketDisconnect:
         pass
     finally:

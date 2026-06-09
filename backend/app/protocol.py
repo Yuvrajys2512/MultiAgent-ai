@@ -18,6 +18,7 @@ S_TOKEN = "token"  # {type, agent, text}  streamed chunk
 S_MESSAGE = "message"  # {type, role, agent, text}  finished turn
 S_TRANSCRIPT = "transcript"  # {type, role, text}  STT result (Phase 3)
 S_TOOL = "tool"  # {type, agent, name, phase: call|result, summary}  agent acted
+S_TELEMETRY = "telemetry"  # {type, cpu, mem, disk, gpu, vram}  live system %
 S_ERROR = "error"  # {type, message}
 S_PONG = "pong"
 
@@ -45,6 +46,11 @@ def transcript(text: str, role: str = "user") -> dict[str, Any]:
 def tool(agent: str, name: str, phase: str, summary: str = "") -> dict[str, Any]:
     """An agent invoked a tool. phase='call' (about to run) or 'result' (done)."""
     return {"type": S_TOOL, "agent": agent, "name": name, "phase": phase, "summary": summary}
+
+
+def telemetry(data: dict[str, Any]) -> dict[str, Any]:
+    """Live system metrics (percentages); keys absent when a probe is unavailable."""
+    return {"type": S_TELEMETRY, **data}
 
 
 def error(msg: str) -> dict[str, Any]:

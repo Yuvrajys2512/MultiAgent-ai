@@ -1,7 +1,8 @@
 """The agent roster + the orchestrator's routing logic.
 
-For now routing is a fast keyword heuristic. In a later phase the orchestrator
-(JARVIS) will use the LLM itself to classify intent and delegate.
+Routing is LLM-based: a tiny classification call decides which specialist
+handles the message (sticky to the current specialist for follow-ups). The
+keyword heuristic remains as the offline / bad-output fallback.
 """
 
 from __future__ import annotations
@@ -93,3 +94,58 @@ def route(text: str) -> str:
         if any(k in t for k in keywords):
             return agent_id
     return ORCHESTRATOR_ID
+
+
+# What the dispatcher LLM sees. Routing-focused, not persona-focused.
+_ROUTER_ROSTER = """\
+- jarvis: general conversation, greetings, opinions, anything that fits nowhere else
+- friday: research, news, weather, web searches, looking things up online
+- edith: this local PC — files, folders, opening apps, processes, system status
+- ultron: automation, scripts, writing code, multi-step jobs
+- karen: media, music, volume, timers, reminders, smart-home"""
+
+
+async def smart_route(text: str, current: str, history: list[dict] | None = None) -> str:
+    """LLM intent classification with the keyword heuristic as fallback.
+
+    Sticky: short follow-ups ("open it", "and then?") stay with `current` so
+    multi-turn exchanges don't bounce between specialists mid-conversation.
+    """
+    from .llm import chat  # local import: llm never imports agents, but be safe
+
+    recent = ""
+    if history:
+        # History also carries tool round-trips; the dispatcher only needs talk.
+        tail = [
+            m for m in history
+            if m.get("role") in ("user", "assistant") and m.get("content")
+        ][-4:]
+        recent = "\n".join(f"{m['role']}: {m['content'][:160]}" for m in tail)
+        recent = f"\nRecent conversation:\n{recent}\n"
+
+    system = (
+        "You are the dispatcher of a multi-agent assistant. Specialists:\n"
+        f"{_ROUTER_ROSTER}\n"
+        f"Current specialist: {current}.{recent}\n"
+        "Reply with ONLY one specialist id (one word). If the user's message is "
+        "a short follow-up continuing the current topic, reply with the current "
+        "specialist."
+    )
+    try:
+        msg = await chat(
+            AGENTS[ORCHESTRATOR_ID].model,
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": text},
+            ],
+            options={"num_predict": 8, "temperature": 0},
+        )
+    except Exception:  # noqa: BLE001 - routing must never kill the turn
+        msg = None
+    if msg:
+        reply = (msg.get("content") or "").strip().lower()
+        # Take the id that appears earliest in the reply (handles chatty models).
+        hits = [(reply.find(aid), aid) for aid in AGENTS if aid in reply]
+        if hits:
+            return min(hits)[1]
+    return route(text)

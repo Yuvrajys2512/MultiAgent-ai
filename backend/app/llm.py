@@ -71,11 +71,13 @@ async def chat(
     model: str,
     messages: list[dict],
     tools: list[dict] | None = None,
+    options: dict | None = None,
 ) -> dict | None:
     """One non-streaming turn over a full message list, optionally with tools.
 
     Returns the assistant ``message`` dict (which may carry ``tool_calls``), or
     ``None`` if no local model is available (caller should fall back to mock).
+    ``options`` passes Ollama generation options (e.g. num_predict, temperature).
     """
     resolved = await resolve_model(model)
     if resolved is None:
@@ -83,6 +85,8 @@ async def chat(
     payload: dict = {"model": resolved, "messages": messages, "stream": False}
     if tools:
         payload["tools"] = tools
+    if options:
+        payload["options"] = options
     async with httpx.AsyncClient(timeout=None) as client:
         resp = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
         resp.raise_for_status()
